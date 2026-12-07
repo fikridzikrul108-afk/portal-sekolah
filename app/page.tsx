@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ChangeEvent, type ReactNode } from "react";
 import { QRCodeSVG } from "qrcode.react";
+import * as XLSX from "xlsx";
 import { Html5Qrcode, Html5QrcodeSupportedFormats } from "html5-qrcode";
 import { supabase } from "@/lib/supabase";
 import PortalLogin from "./PortalLogin";
@@ -189,8 +190,8 @@ function downloadEmployeeQr(profileId: string, employeeName: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 
-// Titik pusat GPS sekolah. Radius absensi tetap 100 meter.
-const SCHOOL_LOCATION = { latitude: -7.064855, longitude: 107.568025, radiusMeters: 100 };
+// Titik pusat GPS sekolah. Radius absensi tetap 75 meter.
+const SCHOOL_LOCATION = { latitude: -7.054884930076342, longitude: 107.56786785040421, radiusMeters: 75 };
 // GPS dan validasi radius absensi aktif.
 const ATTENDANCE_GPS_TEST_MODE = false;
 
@@ -253,6 +254,68 @@ const isTeacherOnTime = (name: unknown, date: string, timestamp: string | Date) 
   return time <= getTeacherMorningCutoff(name, date);
 };
 
+// Jadwal khusus pengawasan ASAS SD Islam Al-Barkah (7–15 Desember 2026).
+// Nilai adalah jam sesi pengawasan PERTAMA setiap guru pada tanggal tersebut.
+// Kode KG pada jadwal dipetakan ke nomor guru pada kolom KETERANGAN.
+const ASAS_TEACHER_FIRST_SESSION: Record<string, Record<string, string>> = {
+  "2026-12-07": {
+    "rika meliana": "06:30", "faisal akbar yusuf": "06:30", "indra priadi": "06:30",
+    "fawaz naufal": "10:00", "dandi zaenudin": "10:00", "ihsan fauzan": "10:00", "ceng imam qusaeri": "10:00",
+  },
+  "2026-12-08": {
+    "rika meliana": "06:30", "faisal akbar yusuf": "06:30", "indra priadi": "06:30",
+    "fawaz naufal": "10:00", "dandi zaenudin": "10:00", "sumiati": "10:00", "sri nurf": "10:00",
+  },
+  "2026-12-09": {
+    "rika meliana": "06:30", "indra priadi": "06:30", "sumiati": "06:30",
+    "fawaz naufal": "10:00", "dandi zaenudin": "10:00", "sri nurf": "10:00", "azkiya khoerunnisa": "10:00",
+  },
+  "2026-12-10": {
+    "rika meliana": "06:30", "faisal akbar yusuf": "06:30", "indra priadi": "06:30",
+    "azkiya khoerunnisa": "10:00", "dandi zaenudin": "10:00", "sumiati": "10:00",
+  },
+  "2026-12-11": {
+    "rika meliana": "06:30", "sumiati": "06:30", "annisa fauziah": "06:30",
+    "azkiya khoerunnisa": "08:55", "ihsan fauzan": "08:55", "ceng imam qusaeri": "08:55",
+  },
+  "2026-12-14": {
+    "rika meliana": "06:30", "faisal akbar yusuf": "06:30", "azkiya khoerunnisa": "06:30",
+    "sumiati": "10:00", "ihsan fauzan": "10:00", "ceng imam qusaeri": "10:00",
+  },
+  "2026-12-15": {
+    "sri nurf": "06:30", "sumiati": "10:00", "niky komala dewi": "10:00", "ceng imam qusaeri": "10:00",
+  },
+};
+
+const getAsasFirstSession = (name: unknown, date: string) => {
+  const schedule = ASAS_TEACHER_FIRST_SESSION[date];
+  if (!schedule) return null;
+  const normalizedName = normalizeAttendanceTeacherName(name);
+  const match = Object.entries(schedule).find(([key]) =>
+    normalizedName === key || normalizedName.startsWith(`${key} `) || key.startsWith(`${normalizedName} `) ||
+    (key === "sri nurf" && normalizedName.startsWith("siti nurf")) ||
+    (key === "ceng imam qusaeri" && normalizedName.startsWith("geng imam qusaeri"))
+  );
+  return match?.[1] ?? null;
+};
+
+const isAsasAttendanceDate = (date: string) => Object.prototype.hasOwnProperty.call(ASAS_TEACHER_FIRST_SESSION, date);
+
+// ASAS: pintu absensi dibuka pukul 06.00 WIB sampai 5 menit setelah sesi pertama dimulai.
+const getAsasCheckInWindowMessage = (name: unknown, date: string, timestamp: string | Date) => {
+  const firstSession = getAsasFirstSession(name, date);
+  if (!firstSession) return "Nama Anda tidak tercantum sebagai pengawas ASAS pada tanggal ini.";
+  const nowTime = new Date(timestamp).toLocaleTimeString("en-GB", {
+    timeZone: "Asia/Jakarta", hour: "2-digit", minute: "2-digit", hour12: false,
+  });
+  const [hour, minute] = firstSession.split(":").map(Number);
+  const cutoffMinutes = hour * 60 + minute + 5;
+  const cutoff = `${String(Math.floor(cutoffMinutes / 60)).padStart(2, "0")}:${String(cutoffMinutes % 60).padStart(2, "0")}`;
+  if (nowTime < "06:00") return "Absensi ASAS dibuka mulai pukul 06.00 WIB.";
+  if (nowTime > cutoff) return `Batas absensi Anda pukul ${cutoff} WIB (5 menit setelah jadwal pengawasan pertama ${firstSession}).`;
+  return "";
+};
+
 type StudentRecord = {
   id: string;
   name: string;
@@ -260,6 +323,18 @@ type StudentRecord = {
   nisn: string;
   class: string;
   status: string;
+};
+
+type StudentSyncRow = { name: string; nis: string; password: string };
+
+type StudentSyncPreview = {
+  total: number;
+  matched: number;
+  notFound: number;
+  missingUserId: number;
+  duplicateNis: number;
+  skippedMutiara: number;
+  invalidRows: number;
 };
 
 type TeacherRecord = {
@@ -1058,6 +1133,10 @@ export default function Home() {
   const [studentRows, setStudentRows] = useState<StudentRecord[]>([]);
   const [studentLoading, setStudentLoading] = useState(false);
   const [studentError, setStudentError] = useState("");
+  const [studentSyncRows, setStudentSyncRows] = useState<StudentSyncRow[]>([]);
+  const [studentSyncPreview, setStudentSyncPreview] = useState<StudentSyncPreview | null>(null);
+  const [studentSyncLoading, setStudentSyncLoading] = useState(false);
+  const [studentSyncMessage, setStudentSyncMessage] = useState("");
   const [studentFormOpen, setStudentFormOpen] = useState(false);
   const [studentEditingId, setStudentEditingId] = useState<string | null>(null);
   const [studentForm, setStudentForm] = useState({ name: "", nis: "", nisn: "", className: "", status: "Aktif" });
@@ -4950,7 +5029,19 @@ export default function Home() {
     if (role !== "Admin" || !scannedEmployee) return;
     const now = new Date();
     const jakartaToday = now.toLocaleDateString("en-CA", { timeZone: "Asia/Jakarta" });
-    if (!isTeacherScheduledOnDate(scannedEmployee.nama, jakartaToday)) {
+    if (isAsasAttendanceDate(jakartaToday)) {
+      if (!getAsasFirstSession(scannedEmployee.nama, jakartaToday)) {
+        setEmployeeQrError(`${scannedEmployee.nama} tidak tercantum sebagai pengawas ASAS hari ini.`);
+        return;
+      }
+      if (qrAttendanceMode === "masuk") {
+        const windowMessage = getAsasCheckInWindowMessage(scannedEmployee.nama, jakartaToday, new Date());
+        if (windowMessage) {
+          setEmployeeQrError(windowMessage);
+          return;
+        }
+      }
+    } else if (!isTeacherScheduledOnDate(scannedEmployee.nama, jakartaToday)) {
       setEmployeeQrError(`${scannedEmployee.nama} tidak memiliki jadwal mengajar/kehadiran pada hari ini.`);
       return;
     }
@@ -4979,7 +5070,9 @@ export default function Home() {
       }
       const timestamp = new Date().toISOString();
       const timeLabel = new Date(timestamp).toLocaleTimeString("id-ID", { timeZone: "Asia/Jakarta", hour: "2-digit", minute: "2-digit" });
-      const isLate = !isTeacherOnTime(scannedEmployee.nama, jakartaToday, timestamp);
+      const isLate = isAsasAttendanceDate(jakartaToday)
+        ? new Date(timestamp).toLocaleTimeString("en-GB", { timeZone: "Asia/Jakarta", hour: "2-digit", minute: "2-digit", hour12: false }) > (() => { const first = getAsasFirstSession(scannedEmployee.nama, jakartaToday) || "06:30"; const [h, m] = first.split(":").map(Number); const total = h * 60 + m + 5; return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`; })()
+        : !isTeacherOnTime(scannedEmployee.nama, jakartaToday, timestamp);
       const statusLabel = qrAttendanceMode === "masuk" ? (isLate ? "Terlambat" : "Tepat waktu") : "Absen pulang";
       if (qrAttendanceMode === "masuk") {
         const payload = { guru_id: scannedEmployee.profile_id, tanggal: jakartaToday, jam_masuk: timestamp, ...(ATTENDANCE_GPS_TEST_MODE ? {} : { latitude_masuk: latitude, longitude_masuk: longitude, alamat_masuk: address }), keterangan: statusLabel };
@@ -5022,7 +5115,19 @@ export default function Home() {
     }
     const jakartaToday = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Jakarta" });
     const attendanceProfileName = userProfile.nama || name || "Nama belum tersedia";
-    if (!isTeacherScheduledOnDate(attendanceProfileName, jakartaToday)) {
+    if (isAsasAttendanceDate(jakartaToday)) {
+      if (!getAsasFirstSession(attendanceProfileName, jakartaToday)) {
+        alert("Anda tidak tercantum sebagai pengawas ASAS pada hari ini.");
+        return;
+      }
+      if (teacherAttendanceMode === "masuk") {
+        const windowMessage = getAsasCheckInWindowMessage(attendanceProfileName, jakartaToday, new Date());
+        if (windowMessage) {
+          alert(windowMessage);
+          return;
+        }
+      }
+    } else if (!isTeacherScheduledOnDate(attendanceProfileName, jakartaToday)) {
       alert("Hari ini bukan jadwal kehadiran Anda sesuai jadwal sekolah.");
       return;
     }
@@ -5063,9 +5168,11 @@ export default function Home() {
         : { latitude_pulang: location!.latitude, longitude_pulang: location!.longitude, alamat_pulang: address };
 
       if (isMasuk) {
-        const { data, error } = await supabase
-          .from("teacher_attendance")
-          .upsert({ guru_id: currentUserId, tanggal: attendanceDate, jam_masuk: timestamp, ...locationFields }, { onConflict: "guru_id,tanggal" })
+        const checkInPayload = { guru_id: currentUserId, tanggal: attendanceDate, jam_masuk: timestamp, ...locationFields };
+        const attendanceSave = isAsasAttendanceDate(jakartaToday)
+         ? supabase.from("teacher_attendance").insert(checkInPayload as any)
+         : supabase.from("teacher_attendance").upsert(checkInPayload as any, { onConflict: "guru_id,tanggal" });
+        const { data, error } = await attendanceSave
           .select("id, tanggal, jam_masuk, selfie_masuk, jam_pulang, selfie_pulang, latitude_masuk, longitude_masuk, alamat_masuk, latitude_pulang, longitude_pulang, alamat_pulang, status")
           .single();
         if (error) throw new Error(`Absen masuk gagal disimpan: ${error.message}`);
@@ -5073,7 +5180,9 @@ export default function Home() {
         setTeacherAttendanceMode("pulang");
         setTeacherLocationStatus(ATTENDANCE_GPS_TEST_MODE ? "Mode uji coba: GPS dan radius sementara dinonaktifkan." : `Lokasi terverifikasi (${Math.round(getDistanceMeters(location!.latitude, location!.longitude, SCHOOL_LOCATION.latitude, SCHOOL_LOCATION.longitude))} m dari titik sekolah).`);
         const timestampDate = new Date(timestamp);
-        setQrAttendanceResult({ profile_id: currentUserId, qr_token: ownEmployeeQr?.qr_token || "", nama: userProfile.nama || name || "Nama belum tersedia", role: role.toLowerCase().replace(/ /g, "_"), foto_url: userProfile.fotoUrl || null, mode: "masuk", time: timestampDate.toLocaleTimeString("id-ID", { timeZone: "Asia/Jakarta", hour: "2-digit", minute: "2-digit" }), date: timestampDate.toLocaleDateString("id-ID", { timeZone: "Asia/Jakarta", weekday: "long", day: "numeric", month: "long", year: "numeric" }), address, latitude: location?.latitude ?? null, longitude: location?.longitude ?? null, status: isTeacherOnTime(attendanceProfileName, attendanceDate, timestamp) ? "Tepat waktu" : "Terlambat" });
+        setQrAttendanceResult({ profile_id: currentUserId, qr_token: ownEmployeeQr?.qr_token || "", nama: userProfile.nama || name || "Nama belum tersedia", role: role.toLowerCase().replace(/ /g, "_"), foto_url: userProfile.fotoUrl || null, mode: "masuk", time: timestampDate.toLocaleTimeString("id-ID", { timeZone: "Asia/Jakarta", hour: "2-digit", minute: "2-digit" }), date: timestampDate.toLocaleDateString("id-ID", { timeZone: "Asia/Jakarta", weekday: "long", day: "numeric", month: "long", year: "numeric" }), address, latitude: location?.latitude ?? null, longitude: location?.longitude ?? null, status: isAsasAttendanceDate(jakartaToday)
+          ? (new Date(timestamp).toLocaleTimeString("en-GB", { timeZone: "Asia/Jakarta", hour: "2-digit", minute: "2-digit", hour12: false }) <= (() => { const first = getAsasFirstSession(attendanceProfileName, jakartaToday) || "06:30"; const [h, m] = first.split(":").map(Number); const total = h * 60 + m + 5; return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`; })() ? "Tepat waktu" : "Terlambat")
+          : (isTeacherOnTime(attendanceProfileName, attendanceDate, timestamp) ? "Tepat waktu" : "Terlambat") });
 
       } else {
         const { data, error } = await supabase
@@ -5627,6 +5736,184 @@ export default function Home() {
     }
 
     setStudentLoading(false);
+  };
+
+  const normalizeStudentSyncHeader = (value: unknown) =>
+    String(value ?? "").trim().toLowerCase().replace(/[ _.-]/g, "");
+
+  const formatStudentBirthDate = (value: unknown): string => {
+    let day = 0;
+    let month = 0;
+    let year = 0;
+
+    if (value instanceof Date && !Number.isNaN(value.getTime())) {
+      day = value.getDate();
+      month = value.getMonth() + 1;
+      year = value.getFullYear();
+    } else if (typeof value === "number" && Number.isFinite(value)) {
+      const parsed = XLSX.SSF.parse_date_code(value);
+      if (parsed) { day = parsed.d; month = parsed.m; year = parsed.y; }
+    } else {
+      const text = String(value ?? "").trim().replace(/^'+/, "");
+      const iso = text.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+      const normal = text.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{2,4})$/);
+      // Menangani format salah ketik seperti 27/012017 (hari/bulan+tahun).
+      const compact = text.match(/^(\d{1,2})[\/-](\d{2})(\d{4})$/);
+      if (iso) {
+        year = Number(iso[1]); month = Number(iso[2]); day = Number(iso[3]);
+      } else if (normal) {
+        day = Number(normal[1]); month = Number(normal[2]); year = Number(normal[3]);
+        if (year < 100) year += year <= 30 ? 2000 : 1900;
+      } else if (compact) {
+        day = Number(compact[1]); month = Number(compact[2]); year = Number(compact[3]);
+      }
+    }
+
+    if (!day || !month || !year || day > 31 || month > 12 || year < 1900 || year > 2100) return "";
+    const check = new Date(year, month - 1, day);
+    if (check.getFullYear() !== year || check.getMonth() !== month - 1 || check.getDate() !== day) return "";
+    return `${String(day).padStart(2, "0")}${String(month).padStart(2, "0")}${String(year).padStart(4, "0")}`;
+  };
+
+  const normalizeStudentSyncNis = (value: unknown) =>
+    String(value ?? "").trim().toLowerCase().replace(/[^a-z0-9]/g, "");
+
+  const getStudentSyncBirthDate = (name: string, value: unknown): string => {
+    const normalizedName = name.toLowerCase().replace(/[^a-z0-9]/g, "");
+    // Koreksi tanggal yang telah dikonfirmasi Admin.
+    if (normalizedName.includes("omerra") && normalizedName.includes("sunarko")) return "27012017";
+    if (normalizedName.includes("tiara") && normalizedName.includes("ramdhani")) return "01122017";
+    return formatStudentBirthDate(value);
+  };
+
+  const handleStudentSyncFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    if (role !== "Admin") return alert("Hanya Admin yang dapat melakukan sinkronisasi akun.");
+
+    setStudentSyncLoading(true);
+    setStudentSyncPreview(null);
+    setStudentSyncRows([]);
+    setStudentSyncMessage("Membaca Excel dan memeriksa kecocokan NIS...");
+    try {
+      const workbook = XLSX.read(await file.arrayBuffer(), { type: "array", cellDates: true });
+      const sheet = workbook.Sheets[workbook.SheetNames[0]];
+      if (!sheet) throw new Error("Sheet pertama pada Excel tidak ditemukan.");
+      // Baca sebagai matriks agar judul laporan di atas tabel tidak dianggap header.
+      const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+        header: 1,
+        defval: "",
+        raw: true,
+        blankrows: false,
+      });
+      if (!matrix.length) throw new Error("File Excel tidak memiliki data siswa.");
+
+      const findColumn = (headerRow: unknown[], aliases: string[]) =>
+        headerRow.findIndex((cell) => {
+          const key = normalizeStudentSyncHeader(cell);
+          return aliases.some((alias) => key === alias || key.includes(alias));
+        });
+
+      // Cari baris header sebenarnya pada 40 baris pertama, bukan selalu baris pertama.
+      let headerRowIndex = -1;
+      let nameColumn = -1;
+      let nisColumn = -1;
+      let dobColumn = -1;
+      for (let i = 0; i < Math.min(matrix.length, 40); i += 1) {
+        const candidate = matrix[i] ?? [];
+        const nameIndex = findColumn(candidate, ["namasiswa", "nama"]);
+        const nisIndex = findColumn(candidate, ["noinduk", "nis"]);
+        const dobIndex = findColumn(candidate, ["tanggallahir", "tgllahir", "lahir"]);
+        if (nameIndex >= 0 && nisIndex >= 0 && dobIndex >= 0 &&
+            new Set([nameIndex, nisIndex, dobIndex]).size === 3) {
+          headerRowIndex = i;
+          nameColumn = nameIndex;
+          nisColumn = nisIndex;
+          dobColumn = dobIndex;
+          break;
+        }
+      }
+
+      if (headerRowIndex < 0) {
+        const previewRows = matrix.slice(0, 12).map((row, index) =>
+          `Baris ${index + 1}: ${(row ?? []).map((cell) => String(cell ?? "").trim()).filter(Boolean).join(" | ")}`
+        ).join("; ");
+        throw new Error(`Header Nama, NIS, dan Tanggal Lahir belum ditemukan pada 40 baris pertama. Contoh isi awal: ${previewRows}`);
+      }
+
+      const rows: StudentSyncRow[] = [];
+      let skippedMutiara = 0;
+      let invalidRows = 0;
+      matrix.slice(headerRowIndex + 1).forEach((row) => {
+        const name = String(row?.[nameColumn] ?? "").trim();
+        const nis = String(row?.[nisColumn] ?? "").trim();
+        if (!name && !nis) return;
+        if (name.toLowerCase().includes("mutiara")) { skippedMutiara += 1; return; }
+        const password = getStudentSyncBirthDate(name, row?.[dobColumn]);
+        if (!name || !nis || !/^\d{8}$/.test(password)) { invalidRows += 1; return; }
+        rows.push({ name, nis, password });
+      });
+      if (!rows.length) throw new Error("Tidak ada baris valid. Periksa kolom Nama, NIS, dan Tanggal Lahir.");
+
+      const nisCounts = new Map<string, number>();
+      rows.forEach((row) => { const key = normalizeStudentSyncNis(row.nis); nisCounts.set(key, (nisCounts.get(key) ?? 0) + 1); });
+      const duplicateNis = [...nisCounts.values()].filter((count) => count > 1).reduce((sum, count) => sum + count, 0);
+      if (duplicateNis) throw new Error(`Ditemukan ${duplicateNis} baris dengan NIS duplikat di Excel. Perbaiki dulu agar tidak salah akun.`);
+
+      setStudentSyncRows(rows);
+      const { data: sessionData } = await supabase.auth.getSession();
+      const accessToken = sessionData.session?.access_token;
+      if (!accessToken) throw new Error("Sesi login tidak ditemukan. Silakan login kembali.");
+      const response = await fetch("/api/Admin/bulk-reset-student-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${accessToken}` },
+        body: JSON.stringify({ action: "preview", entries: rows.map(({ name, nis }) => ({ name, nis })) }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "Pemeriksaan data gagal.");
+      setStudentSyncPreview({ ...result.summary, skippedMutiara, invalidRows });
+      setStudentSyncMessage("Pemeriksaan selesai. Belum ada password yang diubah.");
+    } catch (error) {
+      setStudentSyncMessage(error instanceof Error ? error.message : "File gagal diproses.");
+      setStudentSyncRows([]);
+      setStudentSyncPreview(null);
+    } finally {
+      setStudentSyncLoading(false);
+    }
+  };
+
+  const executeStudentSync = async () => {
+    if (role !== "Admin" || !studentSyncRows.length || !studentSyncPreview) return;
+    if (studentSyncPreview.matched < 1 || studentSyncPreview.notFound || studentSyncPreview.missingUserId || studentSyncPreview.duplicateNis) {
+      return alert("Masih ada data yang belum cocok atau bermasalah. Perbaiki data terlebih dahulu; tidak ada password yang diubah.");
+    }
+    const count = studentSyncPreview.matched;
+    if (!window.confirm(`PERHATIAN: Anda akan mengatur ulang password ${count} akun siswa menggunakan tanggal lahir (DDMMYYYY). Proses ini tidak dapat dibatalkan. Lanjutkan?`)) return;
+
+    setStudentSyncLoading(true);
+    setStudentSyncMessage("Sedang memperbarui password akun siswa...");
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const accessToken = sessionData.session?.access_token;
+      if (!accessToken) throw new Error("Sesi login tidak ditemukan. Silakan login kembali.");
+      const response = await fetch("/api/Admin/bulk-reset-student-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${accessToken}` },
+        body: JSON.stringify({ action: "execute", entries: studentSyncRows.map(({ nis, password }) => ({ nis, password })) }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "Sinkronisasi gagal.");
+      const summary = result.summary ?? {};
+      setStudentSyncMessage(`Selesai. Berhasil: ${summary.success ?? 0}, gagal: ${summary.failed ?? 0}. Password tidak ditampilkan demi keamanan.`);
+      await loadStudentData();
+      setStudentSyncRows([]);
+      setStudentSyncPreview(null);
+    } catch (error) {
+      setStudentSyncMessage(error instanceof Error ? error.message : "Sinkronisasi gagal.");
+    } finally {
+      setStudentSyncLoading(false);
+    }
   };
 
   const resetStudentForm = () => {
@@ -6820,11 +7107,42 @@ if (!loggedIn) {
                   Total siswa: <span className="font-bold">{studentRows.length}</span>
                 </div>
                 {role === "Admin" && (
-                  <button type="button" onClick={openStudentCreate} className="rounded-xl bg-emerald-600 px-4 py-3 text-sm font-bold text-white shadow-sm transition hover:bg-emerald-700">
-                    + Tambah Siswa
-                  </button>
+                  <div className="flex flex-wrap gap-2">
+                    <label className="cursor-pointer rounded-xl border border-emerald-300 bg-white px-4 py-3 text-sm font-bold text-emerald-700 shadow-sm transition hover:bg-emerald-50">
+                      {studentSyncLoading ? "Memproses..." : "↻ Sinkronisasi Akun Siswa"}
+                      <input type="file" accept=".xlsx,.xls" className="hidden" disabled={studentSyncLoading} onChange={handleStudentSyncFile} />
+                    </label>
+                    <button type="button" onClick={openStudentCreate} className="rounded-xl bg-emerald-600 px-4 py-3 text-sm font-bold text-white shadow-sm transition hover:bg-emerald-700">
+                      + Tambah Siswa
+                    </button>
+                  </div>
                 )}
               </div>
+
+              {role === "Admin" && (studentSyncMessage || studentSyncPreview) && (
+                <div className="mb-5 rounded-2xl border border-sky-200 bg-sky-50 p-4 text-sm text-sky-900">
+                  <p className="font-bold">Sinkronisasi Akun Siswa</p>
+                  {studentSyncMessage && <p className="mt-1">{studentSyncMessage}</p>}
+                  {studentSyncPreview && (
+                    <>
+                      <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+                        <div className="rounded-lg bg-white p-2"><b className="block text-lg">{studentSyncPreview.total}</b><span className="text-xs">Baris diperiksa</span></div>
+                        <div className="rounded-lg bg-white p-2"><b className="block text-lg text-emerald-700">{studentSyncPreview.matched}</b><span className="text-xs">Akun cocok</span></div>
+                        <div className="rounded-lg bg-white p-2"><b className="block text-lg text-red-700">{studentSyncPreview.notFound}</b><span className="text-xs">NIS tidak ditemukan</span></div>
+                        <div className="rounded-lg bg-white p-2"><b className="block text-lg text-amber-700">{studentSyncPreview.missingUserId}</b><span className="text-xs">Belum terhubung akun</span></div>
+                        <div className="rounded-lg bg-white p-2"><b className="block text-lg">{studentSyncPreview.duplicateNis}</b><span className="text-xs">NIS ganda di database</span></div>
+                        <div className="rounded-lg bg-white p-2"><b className="block text-lg">{studentSyncPreview.skippedMutiara}</b><span className="text-xs">Baris Mutiara dilewati</span></div>
+                        <div className="rounded-lg bg-white p-2"><b className="block text-lg">{studentSyncPreview.invalidRows}</b><span className="text-xs">Baris tidak valid</span></div>
+                      </div>
+                      <p className="mt-3 text-xs">Username menggunakan NIS. Password baru menggunakan tanggal lahir dengan format DDMMYYYY. Password lama tidak dapat diperiksa karena tersimpan dalam bentuk hash.</p>
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        <button type="button" onClick={executeStudentSync} disabled={studentSyncLoading || studentSyncPreview.matched < 1 || studentSyncPreview.notFound > 0 || studentSyncPreview.missingUserId > 0 || studentSyncPreview.duplicateNis > 0 || studentSyncPreview.invalidRows > 0} className="rounded-lg bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white disabled:cursor-not-allowed disabled:opacity-50">Konfirmasi & Sinkronkan {studentSyncPreview.matched} Akun</button>
+                        <button type="button" onClick={() => { setStudentSyncRows([]); setStudentSyncPreview(null); setStudentSyncMessage(""); }} disabled={studentSyncLoading} className="rounded-lg border bg-white px-4 py-2.5 text-xs font-bold text-slate-700 disabled:opacity-50">Batalkan</button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
 
               {studentLoading && !studentFormOpen && (
                 <div className="mb-5 rounded-2xl border bg-gray-50 p-4 text-center text-sm text-gray-500">Memuat data siswa dari database...</div>
@@ -8815,7 +9133,7 @@ if (!loggedIn) {
                       <div className="border-b border-emerald-100 bg-emerald-50 px-5 py-4">
                         <p className="text-sm font-semibold text-emerald-700">Absensi Guru</p>
                         <h3 className="mt-1 text-lg font-bold text-gray-900">Kehadiran di Sekolah</h3>
-                        <p className="mt-1 text-sm text-gray-600">Absensi datang dan pulang menggunakan QR pribadi. GPS/radius sedang dinonaktifkan sementara untuk uji coba; aktifkan kembali setelah pengujian.</p>
+                        <p className="mt-1 text-sm text-gray-600"> Absensi datang dan pulang hanya bisa dilakukan di area sd islam al-barkah.</p>
                       </div>
                       <div className="p-5">
                         <div className="mb-5 flex items-center gap-4 rounded-2xl border border-slate-200 bg-slate-50 p-4">
